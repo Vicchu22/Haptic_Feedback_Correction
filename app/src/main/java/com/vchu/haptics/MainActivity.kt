@@ -27,8 +27,16 @@ class MainActivity : Activity() {
                 setOnClickListener { Haptics.play(this@MainActivity, make(this@MainActivity)!!) }
             })
         }
+        btn("3b. Stop battery optimization") {
+            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+        }
         btn("Test notification buzz") { Haptics.notify(this) }
         btn("Test ring (4 s)") { Haptics.startRing(this); l.postDelayed({ Haptics.stop(this) }, 4000) }
+        val logV = TextView(this).apply { textSize = 12f; setTextIsSelectable(true) }
+        fun refresh() { logV.text = AppLog.read(this) }
+        btn("Refresh event log") { refresh() }
+        btn("Clear log") { AppLog.clear(this); refresh() }
+        l.addView(logV); refresh()
         setContentView(ScrollView(this).apply { addView(l) })
     }
 }

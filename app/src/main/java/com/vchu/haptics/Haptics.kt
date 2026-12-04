@@ -17,7 +17,10 @@ object Haptics {
     private fun silent(c: Context) =
         (c.getSystemService(Context.AUDIO_SERVICE) as AudioManager).ringerMode == AudioManager.RINGER_MODE_SILENT
 
-    fun play(c: Context, e: VibrationEffect) = vib(c).vibrate(e, VibrationAttributes.createForUsage(USAGE))
+    fun play(c: Context, e: VibrationEffect) {
+        try { vib(c).vibrate(e, VibrationAttributes.createForUsage(USAGE)) }
+        catch (t: Throwable) { AppLog.add(c, "vibrate error: $t") }
+    }
 
     fun predefinedOk(c: Context, id: Int) =
         vib(c).areEffectsSupported(id)[0] == Vibrator.VIBRATION_EFFECT_SUPPORT_YES
@@ -46,8 +49,10 @@ object Haptics {
 
     /** Heavy hit + light click, repeated about once a second until stop(). */
     fun startRing(c: Context) {
-        if (silent(c) || ringing) return
+        if (silent(c)) { AppLog.add(c, "ring skipped: ringer silent"); return }
+        if (ringing) return
         ringing = true
+        AppLog.add(c, "ring started")
         val app = c.applicationContext
         val loop = object : Runnable {
             override fun run() {
@@ -60,11 +65,12 @@ object Haptics {
         h.post(loop)
     }
 
-    fun stop(c: Context) { ringing = false; h.removeCallbacksAndMessages(null); vib(c).cancel() }
+    fun stop(c: Context) { AppLog.add(c, "ring stop"); ringing = false; h.removeCallbacksAndMessages(null); vib(c).cancel() }
 
     fun notify(c: Context) {
-        if (silent(c)) return
+        if (silent(c)) { AppLog.add(c, "notify skipped: ringer silent"); return }
         val app = c.applicationContext
+        AppLog.add(c, "notify buzz")
         play(app, punch(app, "Double click", "Click", "Thud") ?: fallback())
     }
 }
