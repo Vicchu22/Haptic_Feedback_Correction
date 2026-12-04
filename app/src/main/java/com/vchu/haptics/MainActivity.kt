@@ -13,17 +13,22 @@ class MainActivity : Activity() {
         super.onCreate(b)
         val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 96, 48, 48) }
         fun btn(t: String, f: () -> Unit) = l.addView(Button(this).apply { text = t; setOnClickListener { f() } })
-        l.addView(TextView(this).apply { text = "Punch Haptics\nSet up in order 1 → 4"; textSize = 20f })
+        l.addView(TextView(this).apply { text = "Punch Haptics"; textSize = 20f })
         btn("1. Allow phone state (calls)") { requestPermissions(arrayOf(Manifest.permission.READ_PHONE_STATE), 1) }
         btn("2. Allow notification access") { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
         btn("3. Battery: no restrictions / autostart") {
             startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
         }
+        l.addView(TextView(this).apply { text = "\nEffect tests (greyed = not supported on this phone):" })
+        Haptics.effects.forEach { (name, make) ->
+            val e = make(this)
+            l.addView(Button(this).apply {
+                text = name; isEnabled = e != null
+                setOnClickListener { Haptics.play(this@MainActivity, make(this@MainActivity)!!) }
+            })
+        }
         btn("Test notification buzz") { Haptics.notify(this) }
-        btn("Test ring (3 s)") { Haptics.startRing(this); l.postDelayed({ Haptics.stop(this) }, 3000) }
-        l.addView(TextView(this).apply {
-            text = "\n4. In system Settings turn OFF 'Vibrate when ringing' so you don't get the generic buzz on top."
-        })
-        setContentView(l)
+        btn("Test ring (4 s)") { Haptics.startRing(this); l.postDelayed({ Haptics.stop(this) }, 4000) }
+        setContentView(ScrollView(this).apply { addView(l) })
     }
 }
