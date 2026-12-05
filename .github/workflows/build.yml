@@ -45,7 +45,7 @@ jobs:
                     applicationId 'com.punchy.vib'
                     minSdk 26
                     targetSdk 33
-                    versionCode 4
+                    versionCode 5
                     versionName '1.0'
                 }
                 buildFeatures { aidl true }
@@ -66,6 +66,7 @@ jobs:
             <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
                 <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+                <uses-permission android:name="android.permission.VIBRATE" />
                 <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
                 <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
                 <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
@@ -160,9 +161,13 @@ jobs:
             import android.content.Context;
             import android.content.ServiceConnection;
             import android.content.pm.PackageManager;
+            import android.os.Build;
             import android.os.Handler;
             import android.os.IBinder;
             import android.os.Looper;
+            import android.os.VibrationAttributes;
+            import android.os.VibrationEffect;
+            import android.os.Vibrator;
 
             import java.util.ArrayList;
             import java.util.List;
@@ -267,7 +272,24 @@ jobs:
                 /** -f gives the effect higher priority so typing haptics cannot cut it off. */
                 private static String fl() { return pref("force", 1) == 1 ? " -f" : ""; }
 
+                /** Plays the effect from this app, labelled as a real notification vibration. */
+                private static boolean direct(int id, int usage) {
+                    if (pref("direct", 1) != 1 || Build.VERSION.SDK_INT < 33 || app == null) return false;
+                    try {
+                        Vibrator v = app.getSystemService(Vibrator.class);
+                        v.vibrate(VibrationEffect.createPredefined(id),
+                                new VibrationAttributes.Builder().setUsage(usage).build());
+                        log("direct buzz id " + id);
+                        return true;
+                    } catch (Throwable t) {
+                        log("direct failed: " + t.getClass().getSimpleName() + " " + t.getMessage());
+                        return false;
+                    }
+                }
+
                 public static void notif() {
+                    if (Build.VERSION.SDK_INT >= 33
+                            && direct(pref("notif", 60), VibrationAttributes.USAGE_NOTIFICATION)) return;
                     run("cmd vibrator_manager cancel; cmd vibrator_manager synced" + fl() + " prebaked "
                             + pref("notif", 60) + " &");
                 }
@@ -498,7 +520,7 @@ jobs:
             public class MainActivity extends Activity {
                 private TextView status;
                 private EditText notifEt, ringEt, stopEt;
-                private android.widget.CheckBox forceCb;
+                private android.widget.CheckBox forceCb, directCb;
 
                 private final Shizuku.OnRequestPermissionResultListener permL = (code, res) -> {
                     Vib.bind();
@@ -538,6 +560,11 @@ jobs:
                     forceCb.setChecked(getSharedPreferences("p", 0).getInt("force", 1) == 1);
                     root.addView(forceCb);
 
+                    directCb = new android.widget.CheckBox(this);
+                    directCb.setText("Direct mode for notifications (outranks typing)");
+                    directCb.setChecked(getSharedPreferences("p", 0).getInt("direct", 1) == 1);
+                    root.addView(directCb);
+
                     root.addView(btn("Save IDs", () -> { save(); toast("Saved"); }));
                     root.addView(btn("1. Grant Shizuku permission", () -> {
                         if (!Vib.shizukuUp()) { toast("Start Shizuku first"); return; }
@@ -553,7 +580,6 @@ jobs:
                         Vib.runQueued("pm grant " + p + " android.permission.POST_NOTIFICATIONS");
                         Vib.runQueued("cmd appops set " + p + " RUN_IN_BACKGROUND allow");
                         Vib.runQueued("cmd appops set " + p + " RUN_ANY_IN_BACKGROUND allow");
-                        Vib.runQueued("settings put system notification_vibration_intensity 0");
                         Vib.runQueued("settings put system ring_vibration_intensity 0");
                         toast("Setup sent");
                         status.postDelayed(this::refresh, 1500);
@@ -608,7 +634,10 @@ jobs:
                 private void save() {
                     int n = parse(notifEt, 60), r = parse(ringEt, 99);
                     getSharedPreferences("p", 0).edit().putInt("notif", n).putInt("ring", r).putInt("stop", parse(stopEt, 2))
-                            .putInt("force", forceCb.isChecked() ? 1 : 0).apply();
+                            .putInt("force", forceCb.isChecked() ? 1 : 0)
+                            .putInt("direct", directCb.isChecked() ? 1 : 0).apply();
+                    if (directCb.isChecked() && Vib.shizukuGranted())
+                        Vib.runQueued("settings put system notification_vibration_intensity 3");
                 }
 
                 private static int parse(EditText e, int d) {
