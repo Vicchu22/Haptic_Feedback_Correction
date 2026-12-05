@@ -45,7 +45,7 @@ jobs:
                     applicationId 'com.punchy.vib'
                     minSdk 26
                     targetSdk 33
-                    versionCode 9
+                    versionCode 11
                     versionName '1.0'
                 }
                 buildFeatures { aidl true }
@@ -305,6 +305,8 @@ jobs:
                 }
 
                 public static void ring(boolean first) {
+                    if (Build.VERSION.SDK_INT >= 33
+                            && direct(pref("ring", 99), VibrationAttributes.USAGE_ALARM)) return;
                     run((first ? "cmd vibrator_manager cancel; " : "")
                             + "cmd vibrator_manager synced" + fl() + " prebaked " + pref("ring", 99) + " &");
                 }
@@ -313,6 +315,20 @@ jobs:
 
                 /** Cancel, then replace any long effect with a tiny one, then cancel again. */
                 public static void stop() {
+                    if (Build.VERSION.SDK_INT >= 33 && pref("direct", 1) == 1 && app != null) {
+                        try {
+                            final Vibrator v = app.getSystemService(Vibrator.class);
+                            v.cancel();
+                            v.vibrate(VibrationEffect.createPredefined(pref("stop", 2)),
+                                    new VibrationAttributes.Builder()
+                                            .setUsage(VibrationAttributes.USAGE_ALARM).build());
+                            new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                                try { v.cancel(); } catch (Throwable ignored) {}
+                            }, 150);
+                            log("stop sent (direct)");
+                            return;
+                        } catch (Throwable t) { log("direct stop failed, using shell"); }
+                    }
                     run("cmd vibrator_manager cancel; cmd vibrator_manager synced" + fl() + " prebaked "
                             + pref("stop", 2) + "; cmd vibrator_manager cancel");
                     log("stop sent");
@@ -413,7 +429,7 @@ jobs:
                     seenRingtone = false;
                     Vib.log("ring start");
                     Vib.ring(true);
-                    h.postDelayed(loop, RING_REPEAT_MS);
+                    if (getSharedPreferences("p", 0).getInt("repeat", 1) == 1) h.postDelayed(loop, RING_REPEAT_MS);
                     try { am().registerAudioPlaybackCallback(pbCb, h); watching = true; } catch (Throwable ignored) {}
                 }
 
@@ -434,7 +450,7 @@ jobs:
                     @Override public void onReceive(Context c, Intent i) {
                         String s = i.getStringExtra(TelephonyManager.EXTRA_STATE);
                         if (TelephonyManager.EXTRA_STATE_RINGING.equals(s)) {
-                            if (!ringing && ringerOn()) startRing();
+                            if (!ringing && ringerOn() && getSharedPreferences("p", 0).getInt("calls", 1) == 1) startRing();
                         } else if (ringing) {
                             endRing(String.valueOf(s));
                         }
@@ -536,6 +552,12 @@ jobs:
                     boolean update = prev != null;
                     boolean prevAlerted = prev != null && prev;
                     if (ringing) { Vib.log("skip(ringing) " + pk); return; }
+                    try {
+                        TelephonyManager tmc = (TelephonyManager) getSystemService(Context.TELEPHONY_SERVICE);
+                        if (tmc.getCallState() != TelephonyManager.CALL_STATE_IDLE) {
+                            Vib.log("skip(on a call) " + pk); return;
+                        }
+                    } catch (Throwable ignored) {}
                     Notification n = sbn.getNotification();
                     if (sbn.isOngoing() || (n.flags & Notification.FLAG_GROUP_SUMMARY) != 0
                             || (n.flags & (Notification.FLAG_FOREGROUND_SERVICE | Notification.FLAG_NO_CLEAR)) != 0) {
@@ -613,7 +635,7 @@ jobs:
             public class MainActivity extends Activity {
                 private TextView status;
                 private EditText notifEt, ringEt, stopEt, delayEt;
-                private android.widget.CheckBox forceCb, directCb;
+                private android.widget.CheckBox forceCb, directCb, callsCb, repeatCb;
 
                 private final Shizuku.OnRequestPermissionResultListener permL = (code, res) -> {
                     Vib.bind();
@@ -658,7 +680,7 @@ jobs:
                     root.addView(forceCb);
 
                     directCb = new android.widget.CheckBox(this);
-                    directCb.setText("Direct mode for notifications (outranks typing)");
+                    directCb.setText("Direct mode: notifications + calls, no Shizuku needed after setup");
                     directCb.setChecked(getSharedPreferences("p", 0).getInt("direct", 1) == 1);
                     root.addView(directCb);
 
@@ -672,6 +694,15 @@ jobs:
                     });
                     setLabel.run();
                     root.addView(usageBtn);
+
+                    callsCb = new android.widget.CheckBox(this);
+                    callsCb.setText("Punchy vibration for incoming calls (untick = leave calls to the system)");
+                    callsCb.setChecked(getSharedPreferences("p", 0).getInt("calls", 1) == 1);
+                    root.addView(callsCb);
+                    repeatCb = new android.widget.CheckBox(this);
+                    repeatCb.setText("Repeat ring buzz while ringing (untick = play once per call)");
+                    repeatCb.setChecked(getSharedPreferences("p", 0).getInt("repeat", 1) == 1);
+                    root.addView(repeatCb);
 
                     root.addView(btn("Save IDs", () -> { save(); toast("Saved"); }));
                     root.addView(btn("1. Grant Shizuku permission", () -> {
@@ -744,7 +775,9 @@ jobs:
                     getSharedPreferences("p", 0).edit().putInt("notif", n).putInt("ring", r).putInt("stop", parse(stopEt, 2))
                             .putInt("force", forceCb.isChecked() ? 1 : 0)
                             .putInt("direct", directCb.isChecked() ? 1 : 0)
-                            .putInt("delay", parse(delayEt, 0)).apply();
+                            .putInt("delay", parse(delayEt, 0))
+                            .putInt("calls", callsCb.isChecked() ? 1 : 0)
+                            .putInt("repeat", repeatCb.isChecked() ? 1 : 0).apply();
                     if (Vib.shizukuGranted()) {
                         boolean keepSystemBuzz = directCb.isChecked()
                                 && getSharedPreferences("p", 0).getInt("usage", 0) == 2;
