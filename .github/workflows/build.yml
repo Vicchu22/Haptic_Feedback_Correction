@@ -45,7 +45,7 @@ jobs:
                     applicationId 'com.punchy.vib'
                     minSdk 26
                     targetSdk 33
-                    versionCode 14
+                    versionCode 15
                     versionName '1.0'
                 }
                 buildFeatures { aidl true }
@@ -67,7 +67,6 @@ jobs:
 
                 <uses-permission android:name="android.permission.READ_PHONE_STATE" />
                 <uses-permission android:name="android.permission.VIBRATE" />
-                <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
                 <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
                 <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
                 <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
@@ -82,15 +81,6 @@ jobs:
                             <category android:name="android.intent.category.LAUNCHER" />
                         </intent-filter>
                     </activity>
-
-                    <service android:name=".KeepService" android:exported="false" />
-
-                    <receiver android:name=".BootReceiver" android:exported="true">
-                        <intent-filter>
-                            <action android:name="android.intent.action.BOOT_COMPLETED" />
-                            <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
-                        </intent-filter>
-                    </receiver>
 
                     <service
                         android:name=".NotifService"
@@ -315,8 +305,6 @@ jobs:
                 }
 
                 public static void ring(boolean first) {
-                    if (Build.VERSION.SDK_INT >= 33 && pref("directcalls", 0) == 1
-                            && direct(pref("ring", 99), VibrationAttributes.USAGE_ALARM)) return;
                     run((first ? "cmd vibrator_manager cancel; " : "")
                             + "cmd vibrator_manager synced" + fl() + " prebaked " + pref("ring", 99) + " &");
                 }
@@ -325,20 +313,6 @@ jobs:
 
                 /** Cancel, then replace any long effect with a tiny one, then cancel again. */
                 public static void stop() {
-                    if (Build.VERSION.SDK_INT >= 33 && pref("direct", 1) == 1 && pref("directcalls", 0) == 1 && app != null) {
-                        try {
-                            final Vibrator v = app.getSystemService(Vibrator.class);
-                            v.cancel();
-                            v.vibrate(VibrationEffect.createPredefined(pref("stop", 2)),
-                                    new VibrationAttributes.Builder()
-                                            .setUsage(VibrationAttributes.USAGE_ALARM).build());
-                            new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                                try { v.cancel(); } catch (Throwable ignored) {}
-                            }, 150);
-                            log("stop sent (direct)");
-                            return;
-                        } catch (Throwable t) { log("direct stop failed, using shell"); }
-                    }
                     run("cmd vibrator_manager cancel; cmd vibrator_manager synced" + fl() + " prebaked "
                             + pref("stop", 2) + "; cmd vibrator_manager cancel");
                     log("stop sent");
@@ -368,6 +342,7 @@ jobs:
             import android.telephony.TelephonyManager;
 
             import java.util.HashMap;
+            import java.util.HashSet;
             import java.util.List;
 
             public class NotifService extends NotificationListenerService {
@@ -380,8 +355,7 @@ jobs:
                 private final Handler h = new Handler(Looper.getMainLooper());
                 private boolean ringing, registered, watching, seenRingtone;
                 private long last;
-                // key -> did the previous version of this notification count as an alerting one?
-                private final HashMap<String, Boolean> alerted = new HashMap<>();
+                private final HashSet<String> seen = new HashSet<>();
                 private final HashMap<String, Runnable> delayed = new HashMap<>();
 
                 private AudioManager am() { return (AudioManager) getSystemService(Context.AUDIO_SERVICE); }
@@ -398,21 +372,6 @@ jobs:
                         } catch (Throwable ignored) {}
                         Vib.ring(false);
                         h.postDelayed(this, RING_REPEAT_MS);
-                    }
-                };
-
-                // Checks the call state every 300 ms so we don't depend on a possibly late broadcast.
-                private final Runnable poll = new Runnable() {
-                    @Override public void run() {
-                        if (!ringing) return;
-                        try {
-                            TelephonyManager tm = (TelephonyManager) getSystemService(Context.TELEPHONY_SERVICE);
-                            if (tm.getCallState() != TelephonyManager.CALL_STATE_RINGING) {
-                                endRing("poll");
-                                return;
-                            }
-                        } catch (Throwable ignored) {}
-                        h.postDelayed(this, 300);
                     }
                 };
 
@@ -453,9 +412,8 @@ jobs:
                     ringing = true;
                     seenRingtone = false;
                     Vib.log("ring start");
-                    h.postDelayed(poll, 300);
                     Vib.ring(true);
-                    if (getSharedPreferences("p", 0).getInt("repeat", 1) == 1) h.postDelayed(loop, RING_REPEAT_MS);
+                    h.postDelayed(loop, RING_REPEAT_MS);
                     try { am().registerAudioPlaybackCallback(pbCb, h); watching = true; } catch (Throwable ignored) {}
                 }
 
@@ -463,7 +421,6 @@ jobs:
                     if (!ringing) return;
                     ringing = false;
                     h.removeCallbacks(loop);
-                    h.removeCallbacks(poll);
                     h.removeCallbacks(recheck);
                     if (watching) {
                         try { am().unregisterAudioPlaybackCallback(pbCb); } catch (Throwable ignored) {}
@@ -477,7 +434,7 @@ jobs:
                     @Override public void onReceive(Context c, Intent i) {
                         String s = i.getStringExtra(TelephonyManager.EXTRA_STATE);
                         if (TelephonyManager.EXTRA_STATE_RINGING.equals(s)) {
-                            if (!ringing && ringerOn() && getSharedPreferences("p", 0).getInt("calls", 1) == 1) startRing();
+                            if (!ringing && ringerOn()) startRing();
                         } else if (ringing) {
                             endRing(String.valueOf(s));
                         }
@@ -494,8 +451,16 @@ jobs:
                 }
 
                 private void keepAlive() {
-                    try { startForegroundService(new Intent(this, KeepService.class)); }
-                    catch (Throwable t) { Vib.log("keepalive failed: " + t.getClass().getSimpleName()); }
+                    try {
+                        NotificationManager nm = getSystemService(NotificationManager.class);
+                        nm.createNotificationChannel(new NotificationChannel("keep", "Punchy Vibe running",
+                                NotificationManager.IMPORTANCE_MIN));
+                        Notification nt = new Notification.Builder(this, "keep")
+                                .setContentTitle("Punchy Vibe active")
+                                .setSmallIcon(android.R.drawable.stat_notify_more)
+                                .setOngoing(true).build();
+                        startForeground(4242, nt);
+                    } catch (Throwable t) { Vib.log("keepalive failed: " + t.getClass().getSimpleName()); }
                 }
 
                 @Override public void onListenerConnected() {
@@ -503,8 +468,7 @@ jobs:
                     keepAlive();
                     Vib.bind();
                     try {
-                        for (StatusBarNotification s : getActiveNotifications())
-                            alerted.put(s.getKey(), !s.isOngoing());
+                        for (StatusBarNotification s : getActiveNotifications()) seen.add(s.getKey());
                     } catch (Throwable ignored) {}
                     if (registered) return;
                     IntentFilter f = new IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED);
@@ -554,7 +518,7 @@ jobs:
                 @Override
                 public void onNotificationRemoved(StatusBarNotification sbn, RankingMap rm) {
                     String key = sbn.getKey();
-                    alerted.remove(key);
+                    seen.remove(key);
                     Runnable r = delayed.remove(key);
                     if (r != null) {
                         h.removeCallbacks(r);
@@ -567,16 +531,8 @@ jobs:
                     if (getPackageName().equals(sbn.getPackageName())) return;
                     String pk = sbn.getPackageName();
                     String key = sbn.getKey();
-                    Boolean prev = alerted.put(key, false);
-                    boolean update = prev != null;
-                    boolean prevAlerted = prev != null && prev;
+                    boolean update = !seen.add(key);
                     if (ringing) { Vib.log("skip(ringing) " + pk); return; }
-                    try {
-                        TelephonyManager tmc = (TelephonyManager) getSystemService(Context.TELEPHONY_SERVICE);
-                        if (tmc.getCallState() != TelephonyManager.CALL_STATE_IDLE) {
-                            Vib.log("skip(on a call) " + pk); return;
-                        }
-                    } catch (Throwable ignored) {}
                     Notification n = sbn.getNotification();
                     if (sbn.isOngoing() || (n.flags & Notification.FLAG_GROUP_SUMMARY) != 0
                             || (n.flags & (Notification.FLAG_FOREGROUND_SERVICE | Notification.FLAG_NO_CLEAR)) != 0) {
@@ -589,23 +545,17 @@ jobs:
                             Vib.log("skip(progress) " + pk); return;
                         }
                     } catch (Throwable ignored) {}
-                    boolean exempt = EXEMPT.contains(pk);
-                    if (!exempt && update && prevAlerted && (n.flags & Notification.FLAG_ONLY_ALERT_ONCE) != 0) {
-                        alerted.put(key, true);
+                    boolean exempt = EXEMPT.contains(pk);   // Gemini / Google app: never filtered by the two rules below
+                    if (!exempt && update && (n.flags & Notification.FLAG_ONLY_ALERT_ONCE) != 0) {
                         Vib.log("skip(silent update) " + pk); return;
                     }
-                    if (!exempt && update && prevAlerted && isSelfMessage(n)) {
-                        alerted.put(key, true);
-                        Vib.log("skip(your own message) " + pk); return;
-                    }
+                    if (!exempt && isSelfMessage(n)) { Vib.log("skip(your own message) " + pk); return; }
 
                     Ranking r = new Ranking();
                     if (rm != null && rm.getRanking(key, r)
                             && r.getImportance() < NotificationManager.IMPORTANCE_DEFAULT) {
                         Vib.log("skip(low importance " + r.getImportance() + ") " + pk); return;
                     }
-
-                    alerted.put(key, true);
 
                     if (!ringerOn()) { Vib.log("skip(silent mode) " + pk); return; }
                     if (getCurrentInterruptionFilter() != INTERRUPTION_FILTER_ALL) {
@@ -630,53 +580,8 @@ jobs:
                 }
             }
             EOF_8
-            mkdir -p "$(dirname 'app/src/main/java/com/punchy/vib/KeepService.java')"
-            cat > 'app/src/main/java/com/punchy/vib/KeepService.java' <<'EOF_9'
-            package com.punchy.vib;
-
-            import android.app.Notification;
-            import android.app.NotificationChannel;
-            import android.app.NotificationManager;
-            import android.app.Service;
-            import android.content.Intent;
-            import android.os.IBinder;
-
-            /** Foreground service whose only job is to stop MIUI from freezing this app. */
-            public class KeepService extends Service {
-                @Override public int onStartCommand(Intent i, int flags, int startId) {
-                    try {
-                        NotificationManager nm = getSystemService(NotificationManager.class);
-                        nm.createNotificationChannel(new NotificationChannel("keep", "Punchy Vibe running",
-                                NotificationManager.IMPORTANCE_MIN));
-                        Notification nt = new Notification.Builder(this, "keep")
-                                .setContentTitle("Punchy Vibe active")
-                                .setSmallIcon(android.R.drawable.stat_notify_more)
-                                .setOngoing(true).build();
-                        startForeground(4243, nt);
-                    } catch (Throwable t) { Vib.log("keep service failed: " + t.getClass().getSimpleName()); }
-                    return START_STICKY;
-                }
-
-                @Override public IBinder onBind(Intent i) { return null; }
-            }
-            EOF_9
-            mkdir -p "$(dirname 'app/src/main/java/com/punchy/vib/BootReceiver.java')"
-            cat > 'app/src/main/java/com/punchy/vib/BootReceiver.java' <<'EOF_10'
-            package com.punchy.vib;
-
-            import android.content.BroadcastReceiver;
-            import android.content.Context;
-            import android.content.Intent;
-
-            public class BootReceiver extends BroadcastReceiver {
-                @Override public void onReceive(Context c, Intent i) {
-                    try { c.startForegroundService(new Intent(c, KeepService.class)); }
-                    catch (Throwable t) { Vib.init(c); Vib.log("boot start failed: " + t.getClass().getSimpleName()); }
-                }
-            }
-            EOF_10
             mkdir -p "$(dirname 'app/src/main/java/com/punchy/vib/MainActivity.java')"
-            cat > 'app/src/main/java/com/punchy/vib/MainActivity.java' <<'EOF_11'
+            cat > 'app/src/main/java/com/punchy/vib/MainActivity.java' <<'EOF_9'
             package com.punchy.vib;
 
             import android.Manifest;
@@ -699,7 +604,7 @@ jobs:
             public class MainActivity extends Activity {
                 private TextView status;
                 private EditText notifEt, ringEt, stopEt, delayEt;
-                private android.widget.CheckBox forceCb, directCb, callsCb, repeatCb, directCallsCb;
+                private android.widget.CheckBox forceCb, directCb;
 
                 private final Shizuku.OnRequestPermissionResultListener permL = (code, res) -> {
                     Vib.bind();
@@ -744,7 +649,7 @@ jobs:
                     root.addView(forceCb);
 
                     directCb = new android.widget.CheckBox(this);
-                    directCb.setText("Direct mode for notifications (no Shizuku needed after setup)");
+                    directCb.setText("Direct mode for notifications (outranks typing)");
                     directCb.setChecked(getSharedPreferences("p", 0).getInt("direct", 1) == 1);
                     root.addView(directCb);
 
@@ -758,19 +663,6 @@ jobs:
                     });
                     setLabel.run();
                     root.addView(usageBtn);
-
-                    callsCb = new android.widget.CheckBox(this);
-                    callsCb.setText("Punchy vibration for incoming calls (untick = leave calls to the system)");
-                    callsCb.setChecked(getSharedPreferences("p", 0).getInt("calls", 1) == 1);
-                    root.addView(callsCb);
-                    directCallsCb = new android.widget.CheckBox(this);
-                    directCallsCb.setText("Direct mode for calls (no Shizuku needed, but stopping on answer may not work). Untick = old tested method, needs Shizuku running");
-                    directCallsCb.setChecked(getSharedPreferences("p", 0).getInt("directcalls", 0) == 1);
-                    root.addView(directCallsCb);
-                    repeatCb = new android.widget.CheckBox(this);
-                    repeatCb.setText("Repeat ring buzz while ringing (untick = play once per call)");
-                    repeatCb.setChecked(getSharedPreferences("p", 0).getInt("repeat", 1) == 1);
-                    root.addView(repeatCb);
 
                     root.addView(btn("Save IDs", () -> { save(); toast("Saved"); }));
                     root.addView(btn("1. Grant Shizuku permission", () -> {
@@ -804,31 +696,14 @@ jobs:
                         toast("Restored");
                     }));
                     root.addView(btn("Refresh status", this::refresh));
-                    root.addView(btn("Allow unrestricted battery (dialog)", () -> {
-                        try {
-                            startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                    android.net.Uri.parse("package:" + getPackageName())));
-                        } catch (Throwable t) { toast("Not available on this phone"); }
-                    }));
                     root.addView(btn("Fallback: notification access settings", () ->
                         startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))));
                     root.addView(btn("Fallback: phone permission", () ->
                         requestPermissions(new String[]{Manifest.permission.READ_PHONE_STATE}, 2)));
                 }
 
-                private boolean serviceRunning(Class<?> c) {
-                    try {
-                        android.app.ActivityManager am =
-                                (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
-                        for (android.app.ActivityManager.RunningServiceInfo s : am.getRunningServices(100))
-                            if (c.getName().equals(s.service.getClassName())) return true;
-                    } catch (Throwable ignored) {}
-                    return false;
-                }
-
                 @Override protected void onResume() {
                     super.onResume();
-                    try { startForegroundService(new Intent(this, KeepService.class)); } catch (Throwable ignored) {}
                     Vib.bind();
                     try {
                         android.service.notification.NotificationListenerService.requestRebind(
@@ -852,8 +727,6 @@ jobs:
                             + "\nShell link: " + yn(Vib.connected())
                             + "\nNotification access: " + yn(access)
                             + "\nPhone state permission: " + yn(phone)
-                            + "\nKeep-alive service: " + yn(serviceRunning(KeepService.class))
-                            + "\nNotification listener running: " + yn(serviceRunning(NotifService.class))
                             + "\n\nLast event: " + getSharedPreferences("p", 0).getString("dbg", "none yet"));
                 }
 
@@ -862,10 +735,7 @@ jobs:
                     getSharedPreferences("p", 0).edit().putInt("notif", n).putInt("ring", r).putInt("stop", parse(stopEt, 2))
                             .putInt("force", forceCb.isChecked() ? 1 : 0)
                             .putInt("direct", directCb.isChecked() ? 1 : 0)
-                            .putInt("delay", parse(delayEt, 0))
-                            .putInt("calls", callsCb.isChecked() ? 1 : 0)
-                            .putInt("repeat", repeatCb.isChecked() ? 1 : 0)
-                            .putInt("directcalls", directCallsCb.isChecked() ? 1 : 0).apply();
+                            .putInt("delay", parse(delayEt, 0)).apply();
                     if (Vib.shizukuGranted()) {
                         boolean keepSystemBuzz = directCb.isChecked()
                                 && getSharedPreferences("p", 0).getInt("usage", 0) == 2;
@@ -903,7 +773,7 @@ jobs:
                     return b;
                 }
             }
-            EOF_11
+            EOF_9
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.7
