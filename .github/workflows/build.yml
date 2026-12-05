@@ -45,7 +45,7 @@ jobs:
                     applicationId 'com.punchy.vib'
                     minSdk 26
                     targetSdk 33
-                    versionCode 7
+                    versionCode 8
                     versionName '1.0'
                 }
                 buildFeatures { aidl true }
@@ -342,7 +342,6 @@ jobs:
             import android.telephony.TelephonyManager;
 
             import java.util.HashMap;
-            import java.util.HashSet;
             import java.util.List;
 
             public class NotifService extends NotificationListenerService {
@@ -352,7 +351,8 @@ jobs:
                 private final Handler h = new Handler(Looper.getMainLooper());
                 private boolean ringing, registered, watching, seenRingtone;
                 private long last;
-                private final HashSet<String> seen = new HashSet<>();
+                // key -> did the previous version of this notification count as an alerting one?
+                private final HashMap<String, Boolean> alerted = new HashMap<>();
                 private final HashMap<String, Runnable> delayed = new HashMap<>();
 
                 private AudioManager am() { return (AudioManager) getSystemService(Context.AUDIO_SERVICE); }
@@ -465,7 +465,8 @@ jobs:
                     keepAlive();
                     Vib.bind();
                     try {
-                        for (StatusBarNotification s : getActiveNotifications()) seen.add(s.getKey());
+                        for (StatusBarNotification s : getActiveNotifications())
+                            alerted.put(s.getKey(), !s.isOngoing());
                     } catch (Throwable ignored) {}
                     if (registered) return;
                     IntentFilter f = new IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED);
@@ -515,7 +516,7 @@ jobs:
                 @Override
                 public void onNotificationRemoved(StatusBarNotification sbn, RankingMap rm) {
                     String key = sbn.getKey();
-                    seen.remove(key);
+                    alerted.remove(key);
                     Runnable r = delayed.remove(key);
                     if (r != null) {
                         h.removeCallbacks(r);
@@ -528,7 +529,9 @@ jobs:
                     if (getPackageName().equals(sbn.getPackageName())) return;
                     String pk = sbn.getPackageName();
                     String key = sbn.getKey();
-                    boolean update = !seen.add(key);
+                    Boolean prev = alerted.put(key, false);
+                    boolean update = prev != null;
+                    boolean prevAlerted = prev != null && prev;
                     if (ringing) { Vib.log("skip(ringing) " + pk); return; }
                     Notification n = sbn.getNotification();
                     if (sbn.isOngoing() || (n.flags & Notification.FLAG_GROUP_SUMMARY) != 0
@@ -542,16 +545,22 @@ jobs:
                             Vib.log("skip(progress) " + pk); return;
                         }
                     } catch (Throwable ignored) {}
-                    if (update && (n.flags & Notification.FLAG_ONLY_ALERT_ONCE) != 0) {
+                    if (update && prevAlerted && (n.flags & Notification.FLAG_ONLY_ALERT_ONCE) != 0) {
+                        alerted.put(key, true);
                         Vib.log("skip(silent update) " + pk); return;
                     }
-                    if (isSelfMessage(n)) { Vib.log("skip(your own message) " + pk); return; }
+                    if (isSelfMessage(n)) {
+                        alerted.put(key, true);
+                        Vib.log("skip(your own message) " + pk); return;
+                    }
 
                     Ranking r = new Ranking();
                     if (rm != null && rm.getRanking(key, r)
                             && r.getImportance() < NotificationManager.IMPORTANCE_DEFAULT) {
                         Vib.log("skip(low importance " + r.getImportance() + ") " + pk); return;
                     }
+
+                    alerted.put(key, true);
 
                     if (!ringerOn()) { Vib.log("skip(silent mode) " + pk); return; }
                     if (getCurrentInterruptionFilter() != INTERRUPTION_FILTER_ALL) {
