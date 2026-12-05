@@ -435,200 +435,6 @@ jobs:
                 };
 
                 private boolean ringerOn() {
-                  ed()) return;
-                    try {
-                        binding = true;
-                        Shizuku.UserServiceArgs args = new Shizuku.UserServiceArgs(
-                                new ComponentName(app.getPackageName(), UserService.class.getName()))
-                                .daemon(true)
-                                .processNameSuffix("shell")
-                                .version(2);
-                        Shizuku.bindUserService(args, conn);
-                    } catch (Throwable t) { binding = false; }
-                }
-
-                private static void send(String cmd) {
-                    try { svc.exec(cmd); log("buzz sent"); } catch (Throwable t) { svc = null; log("send failed"); }
-                }
-
-                /** Fire now; dropped if the shell link is not ready. */
-                public static synchronized void run(String cmd) {
-                    if (svc == null) {
-                        latest = cmd;
-                        latestAt = android.os.SystemClock.elapsedRealtime();
-                        log("link down, buzz queued");
-                        bind();
-                        return;
-                    }
-                    send(cmd);
-                }
-
-                /** Fire now, or as soon as the link is ready (for setup commands). */
-                public static synchronized void runQueued(String cmd) {
-                    if (svc == null) { pending.add(cmd); bind(); return; }
-                    send(cmd);
-                }
-
-                private static int pref(String k, int d) {
-                    return app.getSharedPreferences("p", 0).getInt(k, d);
-                }
-
-                /** -f gives the effect higher priority so typing haptics cannot cut it off. */
-                private static String fl() { return pref("force", 1) == 1 ? " -f" : ""; }
-
-                /** Plays the effect from this app, labelled as a real notification vibration. */
-                private static boolean direct(int id, int usage) {
-                    if (pref("direct", 1) != 1 || Build.VERSION.SDK_INT < 33 || app == null) return false;
-                    try {
-                        Vibrator v = app.getSystemService(Vibrator.class);
-                        v.vibrate(VibrationEffect.createPredefined(id),
-                                new VibrationAttributes.Builder().setUsage(usage).build());
-                        log("direct buzz id " + id);
-                        return true;
-                    } catch (Throwable t) {
-                        log("direct failed: " + t.getClass().getSimpleName() + " " + t.getMessage());
-                        return false;
-                    }
-                }
-
-                public static void notif() {
-                    if (Build.VERSION.SDK_INT >= 33
-                            && direct(pref("notif", 60), VibrationAttributes.USAGE_NOTIFICATION)) return;
-                    run("cmd vibrator_manager cancel; cmd vibrator_manager synced" + fl() + " prebaked "
-                            + pref("notif", 60) + " &");
-                }
-
-                public static void ring(boolean first) {
-                    run((first ? "cmd vibrator_manager cancel; " : "")
-                            + "cmd vibrator_manager synced" + fl() + " prebaked " + pref("ring", 99) + " &");
-                }
-
-                public static void cancel() { run("cmd vibrator_manager cancel"); }
-
-                /** Cancel, then replace any long effect with a tiny one, then cancel again. */
-                public static void stop() {
-                    run("cmd vibrator_manager cancel; cmd vibrator_manager synced" + fl() + " prebaked "
-                            + pref("stop", 2) + "; cmd vibrator_manager cancel");
-                    log("stop sent");
-                }
-            }
-            EOF_7
-            mkdir -p "$(dirname 'app/src/main/java/com/punchy/vib/NotifService.java')"
-            cat > 'app/src/main/java/com/punchy/vib/NotifService.java' <<'EOF_8'
-            package com.punchy.vib;
-
-            import android.app.Notification;
-            import android.app.NotificationChannel;
-            import android.app.NotificationManager;
-            import android.content.BroadcastReceiver;
-            import android.content.Context;
-            import android.content.Intent;
-            import android.content.IntentFilter;
-            import android.media.AudioAttributes;
-            import android.media.AudioManager;
-            import android.media.AudioPlaybackConfiguration;
-            import android.os.Build;
-            import android.os.Handler;
-            import android.os.Looper;
-            import android.os.SystemClock;
-            import android.service.notification.NotificationListenerService;
-            import android.service.notification.StatusBarNotification;
-            import android.telephony.TelephonyManager;
-
-            import java.util.List;
-
-            public class NotifService extends NotificationListenerService {
-                static final long RING_REPEAT_MS = 6500; // length of your ring effect + small gap
-                static final long MIN_GAP_MS = 1500;     // anti-spam for notifications
-
-                private final Handler h = new Handler(Looper.getMainLooper());
-                private boolean ringing, registered, watching, seenRingtone;
-                private long last;
-
-                private AudioManager am() { return (AudioManager) getSystemService(Context.AUDIO_SERVICE); }
-
-                private final Runnable loop = new Runnable() {
-                    @Override public void run() {
-                        if (!ringing) return;
-                        try {
-                            TelephonyManager tm = (TelephonyManager) getSystemService(Context.TELEPHONY_SERVICE);
-                            if (tm.getCallState() != TelephonyManager.CALL_STATE_RINGING) {
-                                endRing("state check");
-                                return;
-                            }
-                        } catch (Throwable ignored) {}
-                        Vib.ring(false);
-                        h.postDelayed(this, RING_REPEAT_MS);
-                    }
-                };
-
-                private static boolean hasRingtone(List<AudioPlaybackConfiguration> cfgs) {
-                    if (cfgs == null) return false;
-                    for (AudioPlaybackConfiguration c : cfgs) {
-                        try {
-                            if (c.getAudioAttributes().getUsage() == AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                                return true;
-                        } catch (Throwable ignored) {}
-                    }
-                    return false;
-                }
-
-                // Ringtone was playing and then stopped while still ringing => user silenced it with a button.
-                private final Runnable recheck = new Runnable() {
-                    @Override public void run() {
-                        if (ringing && seenRingtone && !hasRingtone(am().getActivePlaybackConfigurations()))
-                            endRing("silenced by button");
-                    }
-                };
-
-                private final AudioManager.AudioPlaybackCallback pbCb = new AudioManager.AudioPlaybackCallback() {
-                    @Override public void onPlaybackConfigChanged(List<AudioPlaybackConfiguration> cfgs) {
-                        if (!ringing) return;
-                        if (hasRingtone(cfgs)) {
-                            if (!seenRingtone) Vib.log("ringtone audio detected");
-                            seenRingtone = true;
-                            h.removeCallbacks(recheck);
-                        } else if (seenRingtone) {
-                            h.removeCallbacks(recheck);
-                            h.postDelayed(recheck, 700);
-                        }
-                    }
-                };
-
-                private void startRing() {
-                    ringing = true;
-                    seenRingtone = false;
-                    Vib.log("ring start");
-                    Vib.ring(true);
-                    h.postDelayed(loop, RING_REPEAT_MS);
-                    try { am().registerAudioPlaybackCallback(pbCb, h); watching = true; } catch (Throwable ignored) {}
-                }
-
-                private void endRing(String why) {
-                    if (!ringing) return;
-                    ringing = false;
-                    h.removeCallbacks(loop);
-                    h.removeCallbacks(recheck);
-                    if (watching) {
-                        try { am().unregisterAudioPlaybackCallback(pbCb); } catch (Throwable ignored) {}
-                        watching = false;
-                    }
-                    Vib.log("ring ended (" + why + ")");
-                    Vib.stop();
-                }
-
-                private final BroadcastReceiver rx = new BroadcastReceiver() {
-                    @Override public void onReceive(Context c, Intent i) {
-                        String s = i.getStringExtra(TelephonyManager.EXTRA_STATE);
-                        if (TelephonyManager.EXTRA_STATE_RINGING.equals(s)) {
-                            if (!ringing && ringerOn()) startRing();
-                        } else if (ringing) {
-                            endRing(String.valueOf(s));
-                        }
-                    }
-                };
-
-                private boolean ringerOn() {
                     return am().getRingerMode() != AudioManager.RINGER_MODE_SILENT;
                 }
 
@@ -768,6 +574,17 @@ jobs:
                     directCb.setText("Direct mode for notifications (outranks typing)");
                     directCb.setChecked(getSharedPreferences("p", 0).getInt("direct", 1) == 1);
                     root.addView(directCb);
+
+                    final Button usageBtn = btn("", () -> {});
+                    final Runnable setLabel = () -> usageBtn.setText("Direct usage label: "
+                            + Vib.USAGE_NAMES[getSharedPreferences("p", 0).getInt("usage", 0)] + " (tap to change)");
+                    usageBtn.setOnClickListener(v -> {
+                        int u = (getSharedPreferences("p", 0).getInt("usage", 0) + 1) % Vib.USAGE_NAMES.length;
+                        getSharedPreferences("p", 0).edit().putInt("usage", u).apply();
+                        setLabel.run();
+                    });
+                    setLabel.run();
+                    root.addView(usageBtn);
 
                     root.addView(btn("Save IDs", () -> { save(); toast("Saved"); }));
                     root.addView(btn("1. Grant Shizuku permission", () -> {
