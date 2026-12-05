@@ -44,8 +44,8 @@ jobs:
                 defaultConfig {
                     applicationId 'com.punchy.vib'
                     minSdk 26
-                    targetSdk 34
-                    versionCode 1
+                    targetSdk 33
+                    versionCode 2
                     versionName '1.0'
                 }
                 buildFeatures { aidl true }
@@ -66,6 +66,9 @@ jobs:
             <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
                 <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+                <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+                <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+                <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
                 <application
                     android:label="Punchy Vibe"
@@ -157,7 +160,9 @@ jobs:
             import android.content.Context;
             import android.content.ServiceConnection;
             import android.content.pm.PackageManager;
+            import android.os.Handler;
             import android.os.IBinder;
+            import android.os.Looper;
 
             import java.util.ArrayList;
             import java.util.List;
@@ -169,6 +174,8 @@ jobs:
                 private static boolean inited, binding;
                 private static IUserService svc;
                 private static final List<String> pending = new ArrayList<>();
+                private static String latest;
+                private static long latestAt;
 
                 private static final ServiceConnection conn = new ServiceConnection() {
                     @Override public void onServiceConnected(ComponentName n, IBinder b) {
@@ -177,12 +184,25 @@ jobs:
                             binding = false;
                             for (String c : pending) send(c);
                             pending.clear();
+                            if (latest != null && android.os.SystemClock.elapsedRealtime() - latestAt < 4000) send(latest);
+                            latest = null;
+                            log("shell link connected");
                         }
                     }
                     @Override public void onServiceDisconnected(ComponentName n) {
                         synchronized (Vib.class) { svc = null; binding = false; }
+                        log("shell link lost, rebinding");
+                        new Handler(Looper.getMainLooper()).postDelayed(Vib::bind, 1000);
                     }
                 };
+
+                public static void log(String s) {
+                    try {
+                        if (app == null) return;
+                        String t = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(new java.util.Date());
+                        app.getSharedPreferences("p", 0).edit().putString("dbg", t + " " + s).apply();
+                    } catch (Throwable ignored) {}
+                }
 
                 public static synchronized void init(Context c) {
                     app = c.getApplicationContext();
@@ -211,20 +231,26 @@ jobs:
                         binding = true;
                         Shizuku.UserServiceArgs args = new Shizuku.UserServiceArgs(
                                 new ComponentName(app.getPackageName(), UserService.class.getName()))
-                                .daemon(false)
+                                .daemon(true)
                                 .processNameSuffix("shell")
-                                .version(1);
+                                .version(2);
                         Shizuku.bindUserService(args, conn);
                     } catch (Throwable t) { binding = false; }
                 }
 
                 private static void send(String cmd) {
-                    try { svc.exec(cmd); } catch (Throwable t) { svc = null; }
+                    try { svc.exec(cmd); log("buzz sent"); } catch (Throwable t) { svc = null; log("send failed"); }
                 }
 
                 /** Fire now; dropped if the shell link is not ready. */
                 public static synchronized void run(String cmd) {
-                    if (svc == null) { bind(); return; }
+                    if (svc == null) {
+                        latest = cmd;
+                        latestAt = android.os.SystemClock.elapsedRealtime();
+                        log("link down, buzz queued");
+                        bind();
+                        return;
+                    }
                     send(cmd);
                 }
 
@@ -256,6 +282,7 @@ jobs:
             package com.punchy.vib;
 
             import android.app.Notification;
+            import android.app.NotificationChannel;
             import android.app.NotificationManager;
             import android.content.BroadcastReceiver;
             import android.content.Context;
@@ -313,7 +340,22 @@ jobs:
                     Vib.init(this);
                 }
 
+                private void keepAlive() {
+                    try {
+                        NotificationManager nm = getSystemService(NotificationManager.class);
+                        nm.createNotificationChannel(new NotificationChannel("keep", "Punchy Vibe running",
+                                NotificationManager.IMPORTANCE_MIN));
+                        Notification nt = new Notification.Builder(this, "keep")
+                                .setContentTitle("Punchy Vibe active")
+                                .setSmallIcon(android.R.drawable.stat_notify_more)
+                                .setOngoing(true).build();
+                        startForeground(4242, nt);
+                    } catch (Throwable t) { Vib.log("keepalive failed: " + t.getClass().getSimpleName()); }
+                }
+
                 @Override public void onListenerConnected() {
+                    Vib.log("listener connected");
+                    keepAlive();
                     Vib.bind();
                     if (registered) return;
                     IntentFilter f = new IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED);
@@ -334,22 +376,29 @@ jobs:
 
                 @Override
                 public void onNotificationPosted(StatusBarNotification sbn, RankingMap rm) {
-                    if (ringing) return;
+                    if (getPackageName().equals(sbn.getPackageName())) return;
+                    String pk = sbn.getPackageName();
+                    if (ringing) { Vib.log("skip(ringing) " + pk); return; }
                     Notification n = sbn.getNotification();
-                    if (sbn.isOngoing()
-                            || (n.flags & Notification.FLAG_GROUP_SUMMARY) != 0
-                            || getPackageName().equals(sbn.getPackageName())) return;
+                    if (sbn.isOngoing() || (n.flags & Notification.FLAG_GROUP_SUMMARY) != 0) {
+                        Vib.log("skip(ongoing/summary) " + pk); return;
+                    }
 
                     Ranking r = new Ranking();
                     if (rm != null && rm.getRanking(sbn.getKey(), r)
-                            && r.getImportance() < NotificationManager.IMPORTANCE_DEFAULT) return;
+                            && r.getImportance() < NotificationManager.IMPORTANCE_DEFAULT) {
+                        Vib.log("skip(low importance " + r.getImportance() + ") " + pk); return;
+                    }
 
-                    if (!ringerOn()) return;
-                    if (getCurrentInterruptionFilter() != INTERRUPTION_FILTER_ALL) return;
+                    if (!ringerOn()) { Vib.log("skip(silent mode) " + pk); return; }
+                    if (getCurrentInterruptionFilter() != INTERRUPTION_FILTER_ALL) {
+                        Vib.log("skip(DND) " + pk); return;
+                    }
 
                     long now = SystemClock.elapsedRealtime();
-                    if (now - last < MIN_GAP_MS) return;
+                    if (now - last < MIN_GAP_MS) { Vib.log("skip(too soon) " + pk); return; }
                     last = now;
+                    Vib.log("firing for " + pk);
                     Vib.notif();
                 }
             }
@@ -420,6 +469,9 @@ jobs:
                         Vib.runQueued("cmd notification allow_listener " + p + "/" + p + ".NotifService");
                         Vib.runQueued("pm grant " + p + " android.permission.READ_PHONE_STATE");
                         Vib.runQueued("dumpsys deviceidle whitelist +" + p);
+                        Vib.runQueued("pm grant " + p + " android.permission.POST_NOTIFICATIONS");
+                        Vib.runQueued("cmd appops set " + p + " RUN_IN_BACKGROUND allow");
+                        Vib.runQueued("cmd appops set " + p + " RUN_ANY_IN_BACKGROUND allow");
                         Vib.runQueued("settings put system notification_vibration_intensity 0");
                         Vib.runQueued("settings put system ring_vibration_intensity 0");
                         toast("Setup sent");
@@ -432,13 +484,22 @@ jobs:
                         Vib.runQueued("settings put system ring_vibration_intensity 3");
                         toast("Restored");
                     }));
+                    root.addView(btn("Refresh status", this::refresh));
                     root.addView(btn("Fallback: notification access settings", () ->
                         startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))));
                     root.addView(btn("Fallback: phone permission", () ->
                         requestPermissions(new String[]{Manifest.permission.READ_PHONE_STATE}, 2)));
                 }
 
-                @Override protected void onResume() { super.onResume(); Vib.bind(); refresh(); }
+                @Override protected void onResume() {
+                    super.onResume();
+                    Vib.bind();
+                    try {
+                        android.service.notification.NotificationListenerService.requestRebind(
+                                new android.content.ComponentName(this, NotifService.class));
+                    } catch (Throwable ignored) {}
+                    refresh();
+                }
 
                 @Override protected void onDestroy() {
                     Shizuku.removeRequestPermissionResultListener(permL);
@@ -454,7 +515,8 @@ jobs:
                             + "\nShizuku permission: " + yn(Vib.shizukuGranted())
                             + "\nShell link: " + yn(Vib.connected())
                             + "\nNotification access: " + yn(access)
-                            + "\nPhone state permission: " + yn(phone));
+                            + "\nPhone state permission: " + yn(phone)
+                            + "\n\nLast event: " + getSharedPreferences("p", 0).getString("dbg", "none yet"));
                 }
 
                 private void save() {
