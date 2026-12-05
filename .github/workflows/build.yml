@@ -45,7 +45,7 @@ jobs:
                     applicationId 'com.punchy.vib'
                     minSdk 26
                     targetSdk 33
-                    versionCode 6
+                    versionCode 7
                     versionName '1.0'
                 }
                 buildFeatures { aidl true }
@@ -341,6 +341,8 @@ jobs:
             import android.service.notification.StatusBarNotification;
             import android.telephony.TelephonyManager;
 
+            import java.util.HashMap;
+            import java.util.HashSet;
             import java.util.List;
 
             public class NotifService extends NotificationListenerService {
@@ -350,6 +352,8 @@ jobs:
                 private final Handler h = new Handler(Looper.getMainLooper());
                 private boolean ringing, registered, watching, seenRingtone;
                 private long last;
+                private final HashSet<String> seen = new HashSet<>();
+                private final HashMap<String, Runnable> delayed = new HashMap<>();
 
                 private AudioManager am() { return (AudioManager) getSystemService(Context.AUDIO_SERVICE); }
 
@@ -460,6 +464,9 @@ jobs:
                     Vib.log("listener connected");
                     keepAlive();
                     Vib.bind();
+                    try {
+                        for (StatusBarNotification s : getActiveNotifications()) seen.add(s.getKey());
+                    } catch (Throwable ignored) {}
                     if (registered) return;
                     IntentFilter f = new IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED);
                     if (Build.VERSION.SDK_INT >= 33) registerReceiver(rx, f, Context.RECEIVER_EXPORTED);
@@ -477,18 +484,71 @@ jobs:
                     registered = false;
                 }
 
+                private static boolean isSelfMessage(Notification n) {
+                    try {
+                        android.os.Parcelable[] ms = n.extras.getParcelableArray(Notification.EXTRA_MESSAGES);
+                        if (ms == null || ms.length == 0) return false;
+                        android.os.Bundle lastMsg = (android.os.Bundle) ms[ms.length - 1];
+                        Object sender = lastMsg.get("sender");
+                        Object sp = lastMsg.get("sender_person");
+                        if (sender == null && sp == null) return true; // no sender = you
+                        Object me = n.extras.get(Notification.EXTRA_MESSAGING_PERSON);
+                        if (sp instanceof android.app.Person && me instanceof android.app.Person) {
+                            CharSequence a = ((android.app.Person) sp).getName();
+                            CharSequence b = ((android.app.Person) me).getName();
+                            if (a != null && a.toString().equals(String.valueOf(b))) return true;
+                        }
+                    } catch (Throwable ignored) {}
+                    return false;
+                }
+
+                private static boolean isTransientCategory(String c) {
+                    return c != null && (c.equals(Notification.CATEGORY_PROGRESS)
+                            || c.equals(Notification.CATEGORY_SERVICE)
+                            || c.equals(Notification.CATEGORY_TRANSPORT)
+                            || c.equals(Notification.CATEGORY_SYSTEM)
+                            || c.equals(Notification.CATEGORY_STATUS)
+                            || c.equals(Notification.CATEGORY_CALL)
+                            || c.equals(Notification.CATEGORY_NAVIGATION));
+                }
+
+                @Override
+                public void onNotificationRemoved(StatusBarNotification sbn, RankingMap rm) {
+                    String key = sbn.getKey();
+                    seen.remove(key);
+                    Runnable r = delayed.remove(key);
+                    if (r != null) {
+                        h.removeCallbacks(r);
+                        Vib.log("cancelled, removed quickly: " + sbn.getPackageName());
+                    }
+                }
+
                 @Override
                 public void onNotificationPosted(StatusBarNotification sbn, RankingMap rm) {
                     if (getPackageName().equals(sbn.getPackageName())) return;
                     String pk = sbn.getPackageName();
+                    String key = sbn.getKey();
+                    boolean update = !seen.add(key);
                     if (ringing) { Vib.log("skip(ringing) " + pk); return; }
                     Notification n = sbn.getNotification();
-                    if (sbn.isOngoing() || (n.flags & Notification.FLAG_GROUP_SUMMARY) != 0) {
-                        Vib.log("skip(ongoing/summary) " + pk); return;
+                    if (sbn.isOngoing() || (n.flags & Notification.FLAG_GROUP_SUMMARY) != 0
+                            || (n.flags & (Notification.FLAG_FOREGROUND_SERVICE | Notification.FLAG_NO_CLEAR)) != 0) {
+                        Vib.log("skip(ongoing/service) " + pk); return;
                     }
+                    if (isTransientCategory(n.category)) { Vib.log("skip(category " + n.category + ") " + pk); return; }
+                    try {
+                        if (n.extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE)
+                                || n.extras.getInt(Notification.EXTRA_PROGRESS_MAX) > 0) {
+                            Vib.log("skip(progress) " + pk); return;
+                        }
+                    } catch (Throwable ignored) {}
+                    if (update && (n.flags & Notification.FLAG_ONLY_ALERT_ONCE) != 0) {
+                        Vib.log("skip(silent update) " + pk); return;
+                    }
+                    if (isSelfMessage(n)) { Vib.log("skip(your own message) " + pk); return; }
 
                     Ranking r = new Ranking();
-                    if (rm != null && rm.getRanking(sbn.getKey(), r)
+                    if (rm != null && rm.getRanking(key, r)
                             && r.getImportance() < NotificationManager.IMPORTANCE_DEFAULT) {
                         Vib.log("skip(low importance " + r.getImportance() + ") " + pk); return;
                     }
@@ -501,8 +561,18 @@ jobs:
                     long now = SystemClock.elapsedRealtime();
                     if (now - last < MIN_GAP_MS) { Vib.log("skip(too soon) " + pk); return; }
                     last = now;
-                    Vib.log("firing for " + pk);
-                    Vib.notif();
+
+                    int d = getSharedPreferences("p", 0).getInt("delay", 0);
+                    if (d <= 0) {
+                        Vib.log("firing for " + pk);
+                        Vib.notif();
+                    } else {
+                        Runnable old = delayed.remove(key);
+                        if (old != null) h.removeCallbacks(old);
+                        Runnable rr = () -> { delayed.remove(key); Vib.log("firing (delayed) for " + pk); Vib.notif(); };
+                        delayed.put(key, rr);
+                        h.postDelayed(rr, d);
+                    }
                 }
             }
             EOF_8
@@ -529,7 +599,7 @@ jobs:
 
             public class MainActivity extends Activity {
                 private TextView status;
-                private EditText notifEt, ringEt, stopEt;
+                private EditText notifEt, ringEt, stopEt, delayEt;
                 private android.widget.CheckBox forceCb, directCb;
 
                 private final Shizuku.OnRequestPermissionResultListener permL = (code, res) -> {
@@ -564,6 +634,10 @@ jobs:
                     root.addView(label("Stop effect ID (replaces ring on reject)"));
                     stopEt = num(getSharedPreferences("p", 0).getInt("stop", 2));
                     root.addView(stopEt);
+
+                    root.addView(label("Delay before notification buzz, ms (0 = instant; raise to ignore flash-notifications)"));
+                    delayEt = num(getSharedPreferences("p", 0).getInt("delay", 0));
+                    root.addView(delayEt);
 
                     forceCb = new android.widget.CheckBox(this);
                     forceCb.setText("Priority mode (-f): typing can't cut the buzz");
@@ -656,9 +730,14 @@ jobs:
                     int n = parse(notifEt, 60), r = parse(ringEt, 99);
                     getSharedPreferences("p", 0).edit().putInt("notif", n).putInt("ring", r).putInt("stop", parse(stopEt, 2))
                             .putInt("force", forceCb.isChecked() ? 1 : 0)
-                            .putInt("direct", directCb.isChecked() ? 1 : 0).apply();
-                    if (directCb.isChecked() && Vib.shizukuGranted())
-                        Vib.runQueued("settings put system notification_vibration_intensity 3");
+                            .putInt("direct", directCb.isChecked() ? 1 : 0)
+                            .putInt("delay", parse(delayEt, 0)).apply();
+                    if (Vib.shizukuGranted()) {
+                        boolean keepSystemBuzz = directCb.isChecked()
+                                && getSharedPreferences("p", 0).getInt("usage", 0) == 2;
+                        Vib.runQueued("settings put system notification_vibration_intensity "
+                                + (keepSystemBuzz ? 3 : 0));
+                    }
                 }
 
                 private static int parse(EditText e, int d) {
