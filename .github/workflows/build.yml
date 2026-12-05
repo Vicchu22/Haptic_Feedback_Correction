@@ -45,7 +45,7 @@ jobs:
                     applicationId 'com.punchy.vib'
                     minSdk 26
                     targetSdk 33
-                    versionCode 15
+                    versionCode 16
                     versionName '1.0'
                 }
                 buildFeatures { aidl true }
@@ -265,7 +265,7 @@ jobs:
                     send(cmd);
                 }
 
-                private static int pref(String k, int d) {
+                static int pref(String k, int d) {
                     return app.getSharedPreferences("p", 0).getInt(k, d);
                 }
 
@@ -303,33 +303,14 @@ jobs:
                     run("cmd vibrator_manager cancel; cmd vibrator_manager synced" + fl() + " prebaked "
                             + pref("notif", 60) + " &");
                 }
-
-                public static void ring(boolean first) {
-                    run((first ? "cmd vibrator_manager cancel; " : "")
-                            + "cmd vibrator_manager synced" + fl() + " prebaked " + pref("ring", 99) + " &");
-                }
-
-                public static void cancel() { run("cmd vibrator_manager cancel"); }
-
-                /** Cancel, then replace any long effect with a tiny one, then cancel again. */
-                public static void stop() {
-                    run("cmd vibrator_manager cancel; cmd vibrator_manager synced" + fl() + " prebaked "
-                            + pref("stop", 2) + "; cmd vibrator_manager cancel");
-                    log("stop sent");
-                }
             }
             EOF_7
-            mkdir -p "$(dirname 'app/src/main/java/com/punchy/vib/NotifService.java')"
-            cat > 'app/src/main/java/com/punchy/vib/NotifService.java' <<'EOF_8'
+            mkdir -p "$(dirname 'app/src/main/java/com/punchy/vib/RingBuzzer.java')"
+            cat > 'app/src/main/java/com/punchy/vib/RingBuzzer.java' <<'EOF_8'
             package com.punchy.vib;
 
-            import android.app.Notification;
-            import android.app.NotificationChannel;
             import android.app.NotificationManager;
-            import android.content.BroadcastReceiver;
             import android.content.Context;
-            import android.content.Intent;
-            import android.content.IntentFilter;
             import android.media.AudioAttributes;
             import android.media.AudioManager;
             import android.media.AudioPlaybackConfiguration;
@@ -337,45 +318,95 @@ jobs:
             import android.os.Handler;
             import android.os.Looper;
             import android.os.SystemClock;
-            import android.service.notification.NotificationListenerService;
-            import android.service.notification.StatusBarNotification;
+            import android.os.VibrationAttributes;
+            import android.os.VibrationEffect;
+            import android.os.Vibrator;
             import android.telephony.TelephonyManager;
 
-            import java.util.HashMap;
-            import java.util.HashSet;
             import java.util.List;
 
-            public class NotifService extends NotificationListenerService {
-                static final long RING_REPEAT_MS = 6500; // length of your ring effect + small gap
-                static final long MIN_GAP_MS = 1500;     // anti-spam for notifications
-                // Apps whose notifications are never treated as "silent update" or "your own message".
-                static final java.util.Set<String> EXEMPT = new java.util.HashSet<>(
-                        java.util.Arrays.asList("com.google.android.googlequicksearchbox"));
+            /**
+             * Ring buzz made of short effect pulses, one every few hundred ms.
+             * Nothing long is ever started, so stopping = simply not firing the next pulse.
+             * Every 250 ms it re-checks whether the user still needs the vibration.
+             * Main thread only.
+             */
+            public final class RingBuzzer {
+                private static final long WATCH_MS = 250, TEST_MS = 4000, SILENCE_DEBOUNCE_MS = 700;
+                private static final Handler h = new Handler(Looper.getMainLooper());
+                private static Context app;
+                private static Vibrator vib;
+                private static boolean active, test, seenRingtone;
+                private static long startedAt, lastRingtoneSeenAt;
 
-                private final Handler h = new Handler(Looper.getMainLooper());
-                private boolean ringing, registered, watching, seenRingtone;
-                private long last;
-                private final HashSet<String> seen = new HashSet<>();
-                private final HashMap<String, Runnable> delayed = new HashMap<>();
+                private RingBuzzer() {}
 
-                private AudioManager am() { return (AudioManager) getSystemService(Context.AUDIO_SERVICE); }
+                public static boolean isActive() { return active; }
 
-                private final Runnable loop = new Runnable() {
+                private static int pref(String k, int d) {
+                    return app.getSharedPreferences("p", 0).getInt(k, d);
+                }
+
+                public static void start(Context c, boolean isTest) {
+                    if (active) return;
+                    app = c.getApplicationContext();
+                    if (!isTest) {
+                        String no = environmentReason();
+                        if (no != null) { Vib.log("ring not started (" + no + ")"); return; }
+                    }
+                    vib = app.getSystemService(Vibrator.class);
+                    active = true;
+                    test = isTest;
+                    seenRingtone = false;
+                    startedAt = SystemClock.elapsedRealtime();
+                    Vib.log(isTest ? "test ring start" : "ring start");
+                    h.post(pulse);
+                    h.postDelayed(watch, WATCH_MS);
+                }
+
+                public static void stop(String why) {
+                    if (!active) return;
+                    active = false;
+                    h.removeCallbacks(pulse);
+                    h.removeCallbacks(watch);
+                    try { vib.cancel(); } catch (Throwable ignored) {}   // normal Android stop; pulses are short anyway
+                    Vib.log("ring stopped (" + why + ")");
+                }
+
+                private static final Runnable pulse = new Runnable() {
                     @Override public void run() {
-                        if (!ringing) return;
+                        if (!active) return;
                         try {
-                            TelephonyManager tm = (TelephonyManager) getSystemService(Context.TELEPHONY_SERVICE);
-                            if (tm.getCallState() != TelephonyManager.CALL_STATE_RINGING) {
-                                endRing("state check");
-                                return;
+                            if (Build.VERSION.SDK_INT >= 33) {
+                                vib.vibrate(VibrationEffect.createPredefined(pref("ringunit", 60)),
+                                        new VibrationAttributes.Builder()
+                                                .setUsage(VibrationAttributes.USAGE_ALARM).build());
                             }
-                        } catch (Throwable ignored) {}
-                        Vib.ring(false);
-                        h.postDelayed(this, RING_REPEAT_MS);
+                        } catch (Throwable t) {
+                            Vib.log("ring pulse failed: " + t.getClass().getSimpleName() + " " + t.getMessage());
+                            stop("pulse failed");
+                            return;
+                        }
+                        h.postDelayed(this, Math.max(150, pref("ringgap", 700)));
                     }
                 };
 
-                private static boolean hasRingtone(List<AudioPlaybackConfiguration> cfgs) {
+                /** Settings under which the phone itself would not vibrate/ring at all. */
+                private static String environmentReason() {
+                    try {
+                        AudioManager am = (AudioManager) app.getSystemService(Context.AUDIO_SERVICE);
+                        if (am.getRingerMode() == AudioManager.RINGER_MODE_SILENT) return "silent mode";
+                    } catch (Throwable ignored) {}
+                    try {
+                        NotificationManager nm = app.getSystemService(NotificationManager.class);
+                        int f = nm.getCurrentInterruptionFilter();
+                        if (f == NotificationManager.INTERRUPTION_FILTER_NONE
+                                || f == NotificationManager.INTERRUPTION_FILTER_ALARMS) return "do not disturb";
+                    } catch (Throwable ignored) {}
+                    return null;
+                }
+
+                private static boolean ringtoneAudible(List<AudioPlaybackConfiguration> cfgs) {
                     if (cfgs == null) return false;
                     for (AudioPlaybackConfiguration c : cfgs) {
                         try {
@@ -386,57 +417,95 @@ jobs:
                     return false;
                 }
 
-                // Ringtone was playing and then stopped while still ringing => user silenced it with a button.
-                private final Runnable recheck = new Runnable() {
-                    @Override public void run() {
-                        if (ringing && seenRingtone && !hasRingtone(am().getActivePlaybackConfigurations()))
-                            endRing("silenced by button");
-                    }
-                };
-
-                private final AudioManager.AudioPlaybackCallback pbCb = new AudioManager.AudioPlaybackCallback() {
-                    @Override public void onPlaybackConfigChanged(List<AudioPlaybackConfiguration> cfgs) {
-                        if (!ringing) return;
-                        if (hasRingtone(cfgs)) {
+                /** Does the user still need the vibration right now? Returns the reason to stop, or null. */
+                private static String reasonToStop() {
+                    long now = SystemClock.elapsedRealtime();
+                    if (test) return now - startedAt > TEST_MS ? "test finished" : null;
+                    try {
+                        TelephonyManager tm = (TelephonyManager) app.getSystemService(Context.TELEPHONY_SERVICE);
+                        if (tm.getCallState() != TelephonyManager.CALL_STATE_RINGING) return "no longer ringing";
+                    } catch (Throwable ignored) {}   // no permission: rely on the broadcast instead
+                    String env = environmentReason();
+                    if (env != null) return env;
+                    // Ringtone audible earlier, gone now => the ringer was silenced (button, flip, etc.).
+                    // Only possible to see while the ringtone is audible (not in vibrate-only mode).
+                    try {
+                        AudioManager am = (AudioManager) app.getSystemService(Context.AUDIO_SERVICE);
+                        if (ringtoneAudible(am.getActivePlaybackConfigurations())) {
                             if (!seenRingtone) Vib.log("ringtone audio detected");
                             seenRingtone = true;
-                            h.removeCallbacks(recheck);
-                        } else if (seenRingtone) {
-                            h.removeCallbacks(recheck);
-                            h.postDelayed(recheck, 700);
+                            lastRingtoneSeenAt = now;
+                        } else if (seenRingtone && now - lastRingtoneSeenAt >= SILENCE_DEBOUNCE_MS) {
+                            return "silenced by button";
                         }
+                    } catch (Throwable ignored) {}
+                    return null;
+                }
+
+                private static final Runnable watch = new Runnable() {
+                    @Override public void run() {
+                        if (!active) return;
+                        String why = reasonToStop();
+                        if (why != null) { stop(why); return; }
+                        h.postDelayed(this, WATCH_MS);
                     }
                 };
+            }
+            EOF_8
+            mkdir -p "$(dirname 'app/src/main/java/com/punchy/vib/NotifService.java')"
+            cat > 'app/src/main/java/com/punchy/vib/NotifService.java' <<'EOF_9'
+            package com.punchy.vib;
 
-                private void startRing() {
-                    ringing = true;
-                    seenRingtone = false;
-                    Vib.log("ring start");
-                    Vib.ring(true);
-                    h.postDelayed(loop, RING_REPEAT_MS);
-                    try { am().registerAudioPlaybackCallback(pbCb, h); watching = true; } catch (Throwable ignored) {}
-                }
+            import android.app.Notification;
+            import android.app.NotificationChannel;
+            import android.app.NotificationManager;
+            import android.content.BroadcastReceiver;
+            import android.content.Context;
+            import android.content.Intent;
+            import android.content.IntentFilter;
+            import android.media.AudioManager;
+            import android.os.Build;
+            import android.os.Handler;
+            import android.os.Looper;
+            import android.os.SystemClock;
+            import android.service.notification.NotificationListenerService;
+            import android.service.notification.StatusBarNotification;
+            import android.telephony.TelephonyManager;
 
-                private void endRing(String why) {
-                    if (!ringing) return;
-                    ringing = false;
-                    h.removeCallbacks(loop);
-                    h.removeCallbacks(recheck);
-                    if (watching) {
-                        try { am().unregisterAudioPlaybackCallback(pbCb); } catch (Throwable ignored) {}
-                        watching = false;
-                    }
-                    Vib.log("ring ended (" + why + ")");
-                    Vib.stop();
-                }
+            import java.util.HashMap;
+            import java.util.HashSet;
+
+            public class NotifService extends NotificationListenerService {
+                static final long MIN_GAP_MS = 1500;     // anti-spam for notifications
+                // Apps whose notifications are never treated as "silent update" or "your own message".
+                static final java.util.Set<String> EXEMPT = new java.util.HashSet<>(
+                        java.util.Arrays.asList("com.google.android.googlequicksearchbox"));
+
+                private final Handler h = new Handler(Looper.getMainLooper());
+                private boolean registered;
+                // True from the first "ringing" of a call until the call leaves the ringing state.
+                // Stops a repeated ringing broadcast from restarting the buzz after it was silenced.
+                private boolean callSession;
+                // True while a call is answered; a ringing call then is "call waiting", which does not ring continuously.
+                private boolean inCall;
+                private long last;
+                private final HashSet<String> seen = new HashSet<>();
+                private final HashMap<String, Runnable> delayed = new HashMap<>();
+
+                private AudioManager am() { return (AudioManager) getSystemService(Context.AUDIO_SERVICE); }
 
                 private final BroadcastReceiver rx = new BroadcastReceiver() {
                     @Override public void onReceive(Context c, Intent i) {
                         String s = i.getStringExtra(TelephonyManager.EXTRA_STATE);
                         if (TelephonyManager.EXTRA_STATE_RINGING.equals(s)) {
-                            if (!ringing && ringerOn()) startRing();
-                        } else if (ringing) {
-                            endRing(String.valueOf(s));
+                            if (!callSession) {
+                                callSession = true;
+                                if (!inCall && ringerOn()) RingBuzzer.start(NotifService.this, false);
+                            }
+                        } else {
+                            callSession = false;
+                            inCall = TelephonyManager.EXTRA_STATE_OFFHOOK.equals(s);
+                            RingBuzzer.stop("call " + s);
                         }
                     }
                 };
@@ -482,6 +551,7 @@ jobs:
                 @Override public void onDestroy() { unreg(); super.onDestroy(); }
 
                 private void unreg() {
+                    RingBuzzer.stop("listener stopped");
                     if (!registered) return;
                     try { unregisterReceiver(rx); } catch (Exception ignored) {}
                     registered = false;
@@ -532,7 +602,12 @@ jobs:
                     String pk = sbn.getPackageName();
                     String key = sbn.getKey();
                     boolean update = !seen.add(key);
-                    if (ringing) { Vib.log("skip(ringing) " + pk); return; }
+                    try {
+                        TelephonyManager tmc = (TelephonyManager) getSystemService(Context.TELEPHONY_SERVICE);
+                        if (tmc.getCallState() != TelephonyManager.CALL_STATE_IDLE) {
+                            Vib.log("skip(on a call) " + pk); return;
+                        }
+                    } catch (Throwable ignored) {}
                     Notification n = sbn.getNotification();
                     if (sbn.isOngoing() || (n.flags & Notification.FLAG_GROUP_SUMMARY) != 0
                             || (n.flags & (Notification.FLAG_FOREGROUND_SERVICE | Notification.FLAG_NO_CLEAR)) != 0) {
@@ -579,9 +654,9 @@ jobs:
                     }
                 }
             }
-            EOF_8
+            EOF_9
             mkdir -p "$(dirname 'app/src/main/java/com/punchy/vib/MainActivity.java')"
-            cat > 'app/src/main/java/com/punchy/vib/MainActivity.java' <<'EOF_9'
+            cat > 'app/src/main/java/com/punchy/vib/MainActivity.java' <<'EOF_10'
             package com.punchy.vib;
 
             import android.Manifest;
@@ -603,7 +678,7 @@ jobs:
 
             public class MainActivity extends Activity {
                 private TextView status;
-                private EditText notifEt, ringEt, stopEt, delayEt;
+                private EditText notifEt, ringUnitEt, ringGapEt, delayEt;
                 private android.widget.CheckBox forceCb, directCb;
 
                 private final Shizuku.OnRequestPermissionResultListener permL = (code, res) -> {
@@ -631,13 +706,12 @@ jobs:
                     root.addView(label("Notification effect ID"));
                     notifEt = num(getSharedPreferences("p", 0).getInt("notif", 60));
                     root.addView(notifEt);
-                    root.addView(label("Ringtone effect ID"));
-                    ringEt = num(getSharedPreferences("p", 0).getInt("ring", 99));
-                    root.addView(ringEt);
-
-                    root.addView(label("Stop effect ID (replaces ring on reject)"));
-                    stopEt = num(getSharedPreferences("p", 0).getInt("stop", 2));
-                    root.addView(stopEt);
+                    root.addView(label("Ring pulse effect ID (short effect, fired again and again while ringing)"));
+                    ringUnitEt = num(getSharedPreferences("p", 0).getInt("ringunit", 60));
+                    root.addView(ringUnitEt);
+                    root.addView(label("Gap between ring pulses, ms"));
+                    ringGapEt = num(getSharedPreferences("p", 0).getInt("ringgap", 700));
+                    root.addView(ringGapEt);
 
                     root.addView(label("Delay before notification buzz, ms (0 = instant; raise to ignore flash-notifications)"));
                     delayEt = num(getSharedPreferences("p", 0).getInt("delay", 0));
@@ -684,12 +758,7 @@ jobs:
                         status.postDelayed(this::refresh, 1500);
                     }));
                     root.addView(btn("Test notification buzz", () -> { save(); Vib.notif(); }));
-                    root.addView(btn("Test ring buzz", () -> { save(); Vib.ring(true); }));
-                    root.addView(btn("Test: ring, then stop after 1.5s", () -> {
-                        save();
-                        Vib.ring(true);
-                        status.postDelayed(Vib::stop, 1500);
-                    }));
+                    root.addView(btn("Test ring pattern (4 s)", () -> { save(); RingBuzzer.start(this, true); }));
                     root.addView(btn("Undo: restore system vibration", () -> {
                         Vib.runQueued("settings put system notification_vibration_intensity 3");
                         Vib.runQueued("settings put system ring_vibration_intensity 3");
@@ -731,8 +800,10 @@ jobs:
                 }
 
                 private void save() {
-                    int n = parse(notifEt, 60), r = parse(ringEt, 99);
-                    getSharedPreferences("p", 0).edit().putInt("notif", n).putInt("ring", r).putInt("stop", parse(stopEt, 2))
+                    int n = parse(notifEt, 60);
+                    getSharedPreferences("p", 0).edit().putInt("notif", n)
+                            .putInt("ringunit", parse(ringUnitEt, 60))
+                            .putInt("ringgap", parse(ringGapEt, 700))
                             .putInt("force", forceCb.isChecked() ? 1 : 0)
                             .putInt("direct", directCb.isChecked() ? 1 : 0)
                             .putInt("delay", parse(delayEt, 0)).apply();
@@ -773,7 +844,7 @@ jobs:
                     return b;
                 }
             }
-            EOF_9
+            EOF_10
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.7
