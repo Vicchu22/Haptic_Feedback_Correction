@@ -1,16 +1,503 @@
-name: Build APK
-on: [push, workflow_dispatch]
+name: Build Punchy Vibe APK
+on:
+  workflow_dispatch:
+  push:
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v5
-        with: { distribution: temurin, java-version: 17 }
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Generate project files
+        run: |
+            mkdir -p "$(dirname 'settings.gradle')"
+            cat > 'settings.gradle' <<'EOF_0'
+            pluginManagement {
+                repositories { google(); mavenCentral(); gradlePluginPortal() }
+            }
+            dependencyResolutionManagement {
+                repositories { google(); mavenCentral() }
+            }
+            rootProject.name = "PunchyVibe"
+            include ':app'
+            EOF_0
+            mkdir -p "$(dirname 'build.gradle')"
+            cat > 'build.gradle' <<'EOF_1'
+            plugins {
+                id 'com.android.application' version '8.5.2' apply false
+            }
+            EOF_1
+            mkdir -p "$(dirname 'gradle.properties')"
+            cat > 'gradle.properties' <<'EOF_2'
+            android.useAndroidX=true
+            org.gradle.jvmargs=-Xmx2g
+            EOF_2
+            mkdir -p "$(dirname 'app/build.gradle')"
+            cat > 'app/build.gradle' <<'EOF_3'
+            plugins { id 'com.android.application' }
+
+            android {
+                namespace 'com.punchy.vib'
+                compileSdk 34
+                defaultConfig {
+                    applicationId 'com.punchy.vib'
+                    minSdk 26
+                    targetSdk 34
+                    versionCode 1
+                    versionName '1.0'
+                }
+                buildFeatures { aidl true }
+                compileOptions {
+                    sourceCompatibility JavaVersion.VERSION_17
+                    targetCompatibility JavaVersion.VERSION_17
+                }
+            }
+
+            dependencies {
+                implementation 'dev.rikka.shizuku:api:13.1.5'
+                implementation 'dev.rikka.shizuku:provider:13.1.5'
+            }
+            EOF_3
+            mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+            cat > 'app/src/main/AndroidManifest.xml' <<'EOF_4'
+            <?xml version="1.0" encoding="utf-8"?>
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+                <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+
+                <application
+                    android:label="Punchy Vibe"
+                    android:theme="@android:style/Theme.DeviceDefault.Light">
+
+                    <activity android:name=".MainActivity" android:exported="true">
+                        <intent-filter>
+                            <action android:name="android.intent.action.MAIN" />
+                            <category android:name="android.intent.category.LAUNCHER" />
+                        </intent-filter>
+                    </activity>
+
+                    <service
+                        android:name=".NotifService"
+                        android:exported="true"
+                        android:label="Punchy Vibe"
+                        android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                        <intent-filter>
+                            <action android:name="android.service.notification.NotificationListenerService" />
+                        </intent-filter>
+                    </service>
+
+                    <provider
+                        android:name="rikka.shizuku.ShizukuProvider"
+                        android:authorities="${applicationId}.shizuku"
+                        android:enabled="true"
+                        android:exported="true"
+                        android:multiprocess="false"
+                        android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+                </application>
+            </manifest>
+            EOF_4
+            mkdir -p "$(dirname 'app/src/main/aidl/com/punchy/vib/IUserService.aidl')"
+            cat > 'app/src/main/aidl/com/punchy/vib/IUserService.aidl' <<'EOF_5'
+            package com.punchy.vib;
+
+            interface IUserService {
+                void destroy() = 16777114;
+                void exec(String cmd) = 2;
+            }
+            EOF_5
+            mkdir -p "$(dirname 'app/src/main/java/com/punchy/vib/UserService.java')"
+            cat > 'app/src/main/java/com/punchy/vib/UserService.java' <<'EOF_6'
+            package com.punchy.vib;
+
+            import java.io.File;
+            import java.io.IOException;
+            import java.io.OutputStream;
+
+            /** Runs inside Shizuku's shell-privileged process. Keeps one persistent sh open. */
+            public class UserService extends IUserService.Stub {
+                private Process proc;
+                private OutputStream out;
+
+                public UserService() {}
+
+                private void ensure() throws IOException {
+                    if (proc != null && proc.isAlive()) return;
+                    ProcessBuilder pb = new ProcessBuilder("sh");
+                    pb.redirectErrorStream(true);
+                    pb.redirectOutput(ProcessBuilder.Redirect.to(new File("/dev/null")));
+                    proc = pb.start();
+                    out = proc.getOutputStream();
+                }
+
+                @Override
+                public synchronized void exec(String cmd) {
+                    try {
+                        ensure();
+                        out.write((cmd + "\n").getBytes());
+                        out.flush();
+                    } catch (Exception e) {
+                        proc = null;
+                    }
+                }
+
+                @Override
+                public void destroy() {
+                    if (proc != null) proc.destroy();
+                    System.exit(0);
+                }
+            }
+            EOF_6
+            mkdir -p "$(dirname 'app/src/main/java/com/punchy/vib/Vib.java')"
+            cat > 'app/src/main/java/com/punchy/vib/Vib.java' <<'EOF_7'
+            package com.punchy.vib;
+
+            import android.content.ComponentName;
+            import android.content.Context;
+            import android.content.ServiceConnection;
+            import android.content.pm.PackageManager;
+            import android.os.IBinder;
+
+            import java.util.ArrayList;
+            import java.util.List;
+
+            import rikka.shizuku.Shizuku;
+
+            public final class Vib {
+                private static Context app;
+                private static boolean inited, binding;
+                private static IUserService svc;
+                private static final List<String> pending = new ArrayList<>();
+
+                private static final ServiceConnection conn = new ServiceConnection() {
+                    @Override public void onServiceConnected(ComponentName n, IBinder b) {
+                        synchronized (Vib.class) {
+                            svc = IUserService.Stub.asInterface(b);
+                            binding = false;
+                            for (String c : pending) send(c);
+                            pending.clear();
+                        }
+                    }
+                    @Override public void onServiceDisconnected(ComponentName n) {
+                        synchronized (Vib.class) { svc = null; binding = false; }
+                    }
+                };
+
+                public static synchronized void init(Context c) {
+                    app = c.getApplicationContext();
+                    if (inited) return;
+                    inited = true;
+                    Shizuku.addBinderReceivedListenerSticky(Vib::bind);
+                    Shizuku.addBinderDeadListener(() -> { synchronized (Vib.class) { svc = null; binding = false; } });
+                }
+
+                public static boolean shizukuUp() {
+                    try { return Shizuku.pingBinder(); } catch (Throwable t) { return false; }
+                }
+
+                public static boolean shizukuGranted() {
+                    try {
+                        return Shizuku.pingBinder()
+                            && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED;
+                    } catch (Throwable t) { return false; }
+                }
+
+                public static synchronized boolean connected() { return svc != null; }
+
+                public static synchronized void bind() {
+                    if (svc != null || binding || app == null || !shizukuGranted()) return;
+                    try {
+                        binding = true;
+                        Shizuku.UserServiceArgs args = new Shizuku.UserServiceArgs(
+                                new ComponentName(app.getPackageName(), UserService.class.getName()))
+                                .daemon(false)
+                                .processNameSuffix("shell")
+                                .version(1);
+                        Shizuku.bindUserService(args, conn);
+                    } catch (Throwable t) { binding = false; }
+                }
+
+                private static void send(String cmd) {
+                    try { svc.exec(cmd); } catch (Throwable t) { svc = null; }
+                }
+
+                /** Fire now; dropped if the shell link is not ready. */
+                public static synchronized void run(String cmd) {
+                    if (svc == null) { bind(); return; }
+                    send(cmd);
+                }
+
+                /** Fire now, or as soon as the link is ready (for setup commands). */
+                public static synchronized void runQueued(String cmd) {
+                    if (svc == null) { pending.add(cmd); bind(); return; }
+                    send(cmd);
+                }
+
+                private static int pref(String k, int d) {
+                    return app.getSharedPreferences("p", 0).getInt(k, d);
+                }
+
+                public static void notif() {
+                    run("cmd vibrator_manager cancel; cmd vibrator_manager synced prebaked "
+                            + pref("notif", 60) + " &");
+                }
+
+                public static void ring(boolean first) {
+                    run((first ? "cmd vibrator_manager cancel; " : "")
+                            + "cmd vibrator_manager synced prebaked " + pref("ring", 99) + " &");
+                }
+
+                public static void cancel() { run("cmd vibrator_manager cancel"); }
+            }
+            EOF_7
+            mkdir -p "$(dirname 'app/src/main/java/com/punchy/vib/NotifService.java')"
+            cat > 'app/src/main/java/com/punchy/vib/NotifService.java' <<'EOF_8'
+            package com.punchy.vib;
+
+            import android.app.Notification;
+            import android.app.NotificationManager;
+            import android.content.BroadcastReceiver;
+            import android.content.Context;
+            import android.content.Intent;
+            import android.content.IntentFilter;
+            import android.media.AudioManager;
+            import android.os.Build;
+            import android.os.Handler;
+            import android.os.Looper;
+            import android.os.SystemClock;
+            import android.service.notification.NotificationListenerService;
+            import android.service.notification.StatusBarNotification;
+            import android.telephony.TelephonyManager;
+
+            public class NotifService extends NotificationListenerService {
+                static final long RING_REPEAT_MS = 6500; // length of your ring effect + small gap
+                static final long MIN_GAP_MS = 1500;     // anti-spam for notifications
+
+                private final Handler h = new Handler(Looper.getMainLooper());
+                private boolean ringing, registered;
+                private long last;
+
+                private final Runnable loop = new Runnable() {
+                    @Override public void run() {
+                        if (!ringing) return;
+                        Vib.ring(false);
+                        h.postDelayed(this, RING_REPEAT_MS);
+                    }
+                };
+
+                private final BroadcastReceiver rx = new BroadcastReceiver() {
+                    @Override public void onReceive(Context c, Intent i) {
+                        String s = i.getStringExtra(TelephonyManager.EXTRA_STATE);
+                        if (TelephonyManager.EXTRA_STATE_RINGING.equals(s)) {
+                            if (!ringing && ringerOn()) {
+                                ringing = true;
+                                Vib.ring(true);
+                                h.postDelayed(loop, RING_REPEAT_MS);
+                            }
+                        } else if (ringing) {
+                            ringing = false;
+                            h.removeCallbacks(loop);
+                            Vib.cancel();
+                        }
+                    }
+                };
+
+                private boolean ringerOn() {
+                    AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                    return am.getRingerMode() != AudioManager.RINGER_MODE_SILENT;
+                }
+
+                @Override public void onCreate() {
+                    super.onCreate();
+                    Vib.init(this);
+                }
+
+                @Override public void onListenerConnected() {
+                    Vib.bind();
+                    if (registered) return;
+                    IntentFilter f = new IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED);
+                    if (Build.VERSION.SDK_INT >= 33) registerReceiver(rx, f, Context.RECEIVER_EXPORTED);
+                    else registerReceiver(rx, f);
+                    registered = true;
+                }
+
+                @Override public void onListenerDisconnected() { unreg(); }
+
+                @Override public void onDestroy() { unreg(); super.onDestroy(); }
+
+                private void unreg() {
+                    if (!registered) return;
+                    try { unregisterReceiver(rx); } catch (Exception ignored) {}
+                    registered = false;
+                }
+
+                @Override
+                public void onNotificationPosted(StatusBarNotification sbn, RankingMap rm) {
+                    if (ringing) return;
+                    Notification n = sbn.getNotification();
+                    if (sbn.isOngoing()
+                            || (n.flags & Notification.FLAG_GROUP_SUMMARY) != 0
+                            || getPackageName().equals(sbn.getPackageName())) return;
+
+                    Ranking r = new Ranking();
+                    if (rm != null && rm.getRanking(sbn.getKey(), r)
+                            && r.getImportance() < NotificationManager.IMPORTANCE_DEFAULT) return;
+
+                    if (!ringerOn()) return;
+                    if (getCurrentInterruptionFilter() != INTERRUPTION_FILTER_ALL) return;
+
+                    long now = SystemClock.elapsedRealtime();
+                    if (now - last < MIN_GAP_MS) return;
+                    last = now;
+                    Vib.notif();
+                }
+            }
+            EOF_8
+            mkdir -p "$(dirname 'app/src/main/java/com/punchy/vib/MainActivity.java')"
+            cat > 'app/src/main/java/com/punchy/vib/MainActivity.java' <<'EOF_9'
+            package com.punchy.vib;
+
+            import android.Manifest;
+            import android.app.Activity;
+            import android.content.Intent;
+            import android.content.pm.PackageManager;
+            import android.os.Bundle;
+            import android.provider.Settings;
+            import android.text.InputType;
+            import android.view.View;
+            import android.widget.Button;
+            import android.widget.EditText;
+            import android.widget.LinearLayout;
+            import android.widget.ScrollView;
+            import android.widget.TextView;
+            import android.widget.Toast;
+
+            import rikka.shizuku.Shizuku;
+
+            public class MainActivity extends Activity {
+                private TextView status;
+                private EditText notifEt, ringEt;
+
+                private final Shizuku.OnRequestPermissionResultListener permL = (code, res) -> {
+                    Vib.bind();
+                    runOnUiThread(this::refresh);
+                };
+
+                @Override protected void onCreate(Bundle b) {
+                    super.onCreate(b);
+                    Vib.init(this);
+                    Shizuku.addRequestPermissionResultListener(permL);
+
+                    int pad = (int) (16 * getResources().getDisplayMetrics().density);
+                    LinearLayout root = new LinearLayout(this);
+                    root.setOrientation(LinearLayout.VERTICAL);
+                    root.setPadding(pad, pad, pad, pad);
+                    ScrollView sv = new ScrollView(this);
+                    sv.addView(root);
+                    setContentView(sv);
+
+                    status = new TextView(this);
+                    status.setTextSize(15);
+                    root.addView(status);
+
+                    root.addView(label("Notification effect ID"));
+                    notifEt = num(getSharedPreferences("p", 0).getInt("notif", 60));
+                    root.addView(notifEt);
+                    root.addView(label("Ringtone effect ID"));
+                    ringEt = num(getSharedPreferences("p", 0).getInt("ring", 99));
+                    root.addView(ringEt);
+
+                    root.addView(btn("Save IDs", () -> { save(); toast("Saved"); }));
+                    root.addView(btn("1. Grant Shizuku permission", () -> {
+                        if (!Vib.shizukuUp()) { toast("Start Shizuku first"); return; }
+                        if (!Vib.shizukuGranted()) Shizuku.requestPermission(1);
+                        else { Vib.bind(); refresh(); }
+                    }));
+                    root.addView(btn("2. One-tap setup (via Shizuku)", () -> {
+                        if (!Vib.shizukuGranted()) { toast("Do step 1 first"); return; }
+                        String p = getPackageName();
+                        Vib.runQueued("cmd notification allow_listener " + p + "/" + p + ".NotifService");
+                        Vib.runQueued("pm grant " + p + " android.permission.READ_PHONE_STATE");
+                        Vib.runQueued("dumpsys deviceidle whitelist +" + p);
+                        Vib.runQueued("settings put system notification_vibration_intensity 0");
+                        Vib.runQueued("settings put system ring_vibration_intensity 0");
+                        toast("Setup sent");
+                        status.postDelayed(this::refresh, 1500);
+                    }));
+                    root.addView(btn("Test notification buzz", () -> { save(); Vib.notif(); }));
+                    root.addView(btn("Test ring buzz", () -> { save(); Vib.ring(true); }));
+                    root.addView(btn("Undo: restore system vibration", () -> {
+                        Vib.runQueued("settings put system notification_vibration_intensity 3");
+                        Vib.runQueued("settings put system ring_vibration_intensity 3");
+                        toast("Restored");
+                    }));
+                    root.addView(btn("Fallback: notification access settings", () ->
+                        startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))));
+                    root.addView(btn("Fallback: phone permission", () ->
+                        requestPermissions(new String[]{Manifest.permission.READ_PHONE_STATE}, 2)));
+                }
+
+                @Override protected void onResume() { super.onResume(); Vib.bind(); refresh(); }
+
+                @Override protected void onDestroy() {
+                    Shizuku.removeRequestPermissionResultListener(permL);
+                    super.onDestroy();
+                }
+
+                private void refresh() {
+                    String listeners = Settings.Secure.getString(getContentResolver(), "enabled_notification_listeners");
+                    boolean access = listeners != null && listeners.contains(getPackageName());
+                    boolean phone = checkSelfPermission(Manifest.permission.READ_PHONE_STATE)
+                            == PackageManager.PERMISSION_GRANTED;
+                    status.setText("Shizuku running: " + yn(Vib.shizukuUp())
+                            + "\nShizuku permission: " + yn(Vib.shizukuGranted())
+                            + "\nShell link: " + yn(Vib.connected())
+                            + "\nNotification access: " + yn(access)
+                            + "\nPhone state permission: " + yn(phone));
+                }
+
+                private void save() {
+                    int n = parse(notifEt, 60), r = parse(ringEt, 99);
+                    getSharedPreferences("p", 0).edit().putInt("notif", n).putInt("ring", r).apply();
+                }
+
+                private static int parse(EditText e, int d) {
+                    try { return Integer.parseInt(e.getText().toString().trim()); } catch (Exception x) { return d; }
+                }
+
+                private static String yn(boolean v) { return v ? "yes" : "NO"; }
+                private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
+
+                private TextView label(String t) {
+                    TextView v = new TextView(this);
+                    v.setText(t);
+                    v.setPadding(0, 24, 0, 0);
+                    return v;
+                }
+
+                private EditText num(int v) {
+                    EditText e = new EditText(this);
+                    e.setInputType(InputType.TYPE_CLASS_NUMBER);
+                    e.setText(String.valueOf(v));
+                    return e;
+                }
+
+                private Button btn(String t, Runnable r) {
+                    Button b = new Button(this);
+                    b.setText(t);
+                    b.setAllCaps(false);
+                    b.setOnClickListener((View v) -> r.run());
+                    return b;
+                }
+            }
+            EOF_9
       - uses: gradle/actions/setup-gradle@v4
-        with: { gradle-version: 8.7 }
-      - run: gradle assembleDebug
+        with:
+          gradle-version: 8.7
+      - name: Build
+        run: gradle assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: PunchHaptics-apk
+          name: PunchyVibe-apk
           path: app/build/outputs/apk/debug/app-debug.apk
